@@ -1,6 +1,11 @@
 package filter
 
-import "testing"
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
 
 func TestWatched(t *testing.T) {
 	m := New(
@@ -65,6 +70,28 @@ func TestValidatePattern(t *testing.T) {
 	for _, p := range []string{"", "  ", "[unclosed", "a/[b"} {
 		if err := ValidatePattern(p); err == nil {
 			t.Errorf("ValidatePattern(%q) should fail", p)
+		}
+	}
+}
+
+func TestResolveInside(t *testing.T) {
+	root := t.TempDir()
+	outside := t.TempDir()
+	if err := os.Symlink(outside, filepath.Join(root, "link")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(outside, "secret.go"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, bad := range []string{"", "../x.go", "a/../../x.go", "/etc/passwd", "..", "link/secret.go", "a\x00b"} {
+		if _, err := ResolveInside(root, bad); err == nil {
+			t.Errorf("ResolveInside(%q) should fail", bad)
+		}
+	}
+	for _, good := range []string{"main.go", "pkg/x.go", "a/../b.go", "missing/new.go"} {
+		abs, err := ResolveInside(root, good)
+		if err != nil || !strings.HasPrefix(abs, root) {
+			t.Errorf("ResolveInside(%q) = %q, %v", good, abs, err)
 		}
 	}
 }

@@ -4,6 +4,7 @@ package filter
 import (
 	"fmt"
 	"path"
+	"path/filepath"
 	"strings"
 )
 
@@ -170,4 +171,32 @@ func (m *Matcher) Included(rel string) bool {
 // the include list and no exclude rule.
 func (m *Matcher) Watched(rel string) bool {
 	return m.Included(rel) && !m.Excluded(rel, false)
+}
+
+// ResolveInside joins a repo-relative path to root and returns the absolute
+// path, rejecting absolute paths, ".." escapes, and symlinks that point
+// outside root. The file need not exist.
+func ResolveInside(root, rel string) (string, error) {
+	if strings.TrimSpace(rel) == "" || strings.ContainsRune(rel, 0) {
+		return "", fmt.Errorf("invalid path %q", rel)
+	}
+	if filepath.IsAbs(rel) || strings.HasPrefix(rel, "/") || strings.HasPrefix(rel, `\`) {
+		return "", fmt.Errorf("path %q must be relative to the project root", rel)
+	}
+	root = filepath.Clean(root)
+	abs := filepath.Join(root, filepath.FromSlash(rel))
+	if !within(root, abs) {
+		return "", fmt.Errorf("path %q escapes the project root", rel)
+	}
+	if realRoot, err := filepath.EvalSymlinks(root); err == nil {
+		if realAbs, err := filepath.EvalSymlinks(abs); err == nil && !within(realRoot, realAbs) {
+			return "", fmt.Errorf("path %q resolves outside the project root", rel)
+		}
+	}
+	return abs, nil
+}
+
+func within(root, p string) bool {
+	r, err := filepath.Rel(root, p)
+	return err == nil && r != ".." && !strings.HasPrefix(r, ".."+string(filepath.Separator))
 }

@@ -44,7 +44,7 @@ func Terminal(f review.Finding, width int) string {
 	if f.CWE != "" {
 		loc += "  " + f.CWE
 	}
-	b.WriteString("  " + dim.Render(loc) + "\n")
+	b.WriteString("  " + dim.Render(loc+"  id:"+f.ID) + "\n")
 	wrap := func(s string) string {
 		if width > 6 {
 			return ansi.Wrap(s, width-4, "")
@@ -53,6 +53,9 @@ func Terminal(f review.Finding, width int) string {
 	}
 	if f.Description != "" {
 		b.WriteString(indent(wrap(f.Description)) + "\n")
+	}
+	if f.Evidence != "" {
+		b.WriteString(indent(dim.Render(wrap("Evidence: "+oneLine(f.Evidence)))) + "\n")
 	}
 	if f.Fix != "" {
 		b.WriteString(indent(wrap("Fix: "+f.Fix)) + "\n")

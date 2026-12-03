@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/t-el/stakeout/internal/review"
 )
@@ -71,7 +72,7 @@ func (w *Writer) load(path string) error {
 	for sc.Scan() {
 		var fd review.Finding
 		if json.Unmarshal(sc.Bytes(), &fd) == nil {
-			w.seen[fd.Key()] = struct{}{}
+			w.seen[fd.ID] = struct{}{}
 		}
 	}
 	return sc.Err()
@@ -82,7 +83,8 @@ func (w *Writer) load(path string) error {
 func (w *Writer) Add(f review.Finding) (bool, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	k := f.Key()
+	f.Normalize()
+	k := f.ID
 	if _, dup := w.seen[k]; dup {
 		return false, nil
 	}
@@ -115,13 +117,20 @@ func (w *Writer) Close() error {
 func Markdown(f review.Finding) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "## [%s] %s\n\n", strings.ToUpper(f.Severity.String()), oneLine(f.Title))
+	fmt.Fprintf(&b, "- **ID:** `%s`\n", f.ID)
 	fmt.Fprintf(&b, "- **Location:** `%s`\n", f.Location())
 	if f.CWE != "" {
 		fmt.Fprintf(&b, "- **CWE:** %s\n", f.CWE)
 	}
-	fmt.Fprintf(&b, "- **Detected:** %s\n\n", f.Time.Format("2006-01-02 15:04:05 MST"))
+	if f.CommitSHA != "" {
+		fmt.Fprintf(&b, "- **Commit:** `%s`\n", f.CommitSHA)
+	}
+	fmt.Fprintf(&b, "- **Detected:** %s\n\n", f.CreatedAt.UTC().Format(time.RFC3339))
 	if f.Description != "" {
 		b.WriteString(f.Description + "\n\n")
+	}
+	if f.Evidence != "" {
+		b.WriteString("```\n" + strings.ReplaceAll(f.Evidence, "```", "'''") + "\n```\n\n")
 	}
 	if f.Fix != "" {
 		b.WriteString("**Fix:** " + f.Fix + "\n\n")

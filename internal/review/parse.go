@@ -12,10 +12,15 @@ import (
 // ErrNoJSON is returned when a model response contains no parsable JSON.
 var ErrNoJSON = errors.New("model response contained no valid JSON findings")
 
-const maxParseAttempts = 50
+const (
+	maxParseAttempts = 50
+	maxEvidence      = 1500
+)
 
 type rawFinding struct {
 	Line        any    `json:"line"`
+	EndLine     any    `json:"end_line"`
+	Evidence    string `json:"evidence"`
 	Severity    string `json:"severity"`
 	CWE         string `json:"cwe"`
 	Title       string `json:"title"`
@@ -30,8 +35,9 @@ var (
 
 // Parse extracts findings from a model response. It tolerates markdown fences,
 // surrounding prose, a bare array, and loosely typed fields. Every returned
-// finding is attributed to file regardless of what the model claimed.
-// Entries without a title are discarded.
+// finding is attributed to file regardless of what the model claimed, gets a
+// stable ID, and has end_line defaulted to line. Entries without a title are
+// discarded.
 func Parse(response, file string, now time.Time) ([]Finding, error) {
 	s := strings.TrimPrefix(response, "\ufeff")
 	attempts := 0
@@ -85,16 +91,20 @@ func normalize(items []rawFinding, file string, now time.Time) []Finding {
 		if !ok {
 			sev = Medium
 		}
-		out = append(out, Finding{
-			Time:        now,
+		f := Finding{
+			CreatedAt:   now.UTC().Truncate(time.Second),
 			File:        file,
 			Line:        parseLine(it.Line),
+			EndLine:     parseLine(it.EndLine),
 			Severity:    sev,
 			CWE:         normalizeCWE(it.CWE),
 			Title:       title,
 			Description: strings.TrimSpace(it.Description),
+			Evidence:    truncateRunes(strings.TrimSpace(it.Evidence), maxEvidence),
 			Fix:         strings.TrimSpace(it.Fix),
-		})
+		}
+		f.Normalize()
+		out = append(out, f)
 	}
 	return out
 }
@@ -121,4 +131,11 @@ func normalizeCWE(v string) string {
 		return ""
 	}
 	return "CWE-" + m[1]
+}
+
+func truncateRunes(s string, n int) string {
+	if r := []rune(s); len(r) > n {
+		return string(r[:n]) + "…"
+	}
+	return s
 }

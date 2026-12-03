@@ -3,6 +3,9 @@
 package review
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"strings"
 	"time"
@@ -60,27 +63,83 @@ func (s *Severity) UnmarshalText(b []byte) error {
 	return nil
 }
 
+// Finding statuses.
+const (
+	StatusOpen      = "open"
+	StatusDismissed = "dismissed"
+)
+
 // Finding is a single security weakness reported by the model.
 type Finding struct {
-	Time        time.Time `json:"time"`
-	File        string    `json:"file"`
-	Line        int       `json:"line"`
-	Severity    Severity  `json:"severity"`
-	CWE         string    `json:"cwe,omitempty"`
-	Title       string    `json:"title"`
-	Description string    `json:"description"`
-	Fix         string    `json:"fix,omitempty"`
+	ID             string     `json:"id"`
+	CommitSHA      string     `json:"commit_sha"`
+	File           string     `json:"file"`
+	Line           int        `json:"line"`
+	EndLine        int        `json:"end_line"`
+	Severity       Severity   `json:"severity"`
+	CWE            string     `json:"cwe,omitempty"`
+	Title          string     `json:"title"`
+	Description    string     `json:"description"`
+	Evidence       string     `json:"evidence,omitempty"`
+	Fix            string     `json:"fix,omitempty"`
+	ScannerVersion string     `json:"scanner_version,omitempty"`
+	Provider       string     `json:"provider,omitempty"`
+	Model          string     `json:"model,omitempty"`
+	CreatedAt      time.Time  `json:"created_at"`
+	Status         string     `json:"status"`
+	DismissReason  string     `json:"dismiss_reason,omitempty"`
+	DismissedAt    *time.Time `json:"dismissed_at,omitempty"`
 }
 
-// Key identifies a finding for de-duplication.
-func (f Finding) Key() string {
-	return fmt.Sprintf("%s|%s|%s|%d", f.File, strings.ToUpper(f.CWE), strings.ToLower(strings.Join(strings.Fields(f.Title), " ")), f.Line)
+// ComputeID returns the stable identifier of a finding: a short hash of its
+// file, line, CWE, and normalized title.
+func (f Finding) ComputeID() string {
+	title := strings.ToLower(strings.Join(strings.Fields(f.Title), " "))
+	sum := sha256.Sum256([]byte(fmt.Sprintf("%s\x00%d\x00%s\x00%s", f.File, f.Line, strings.ToUpper(f.CWE), title)))
+	return hex.EncodeToString(sum[:])[:12]
 }
 
-// Location renders "file:line" (or just the file when the line is unknown).
-func (f Finding) Location() string {
-	if f.Line > 0 {
-		return fmt.Sprintf("%s:%d", f.File, f.Line)
+// Normalize fills derived fields: the ID, a single-line range, and the open
+// status.
+func (f *Finding) Normalize() {
+	if f.EndLine < f.Line {
+		f.EndLine = f.Line
 	}
-	return f.File
+	if f.Status != StatusDismissed {
+		f.Status = StatusOpen
+	}
+	if f.ID == "" {
+		f.ID = f.ComputeID()
+	}
+}
+
+// UnmarshalJSON decodes a finding, accepting records written by earlier
+// versions (which used "time" instead of "created_at" and lacked the ID,
+// range, and status fields).
+func (f *Finding) UnmarshalJSON(b []byte) error {
+	type plain Finding
+	aux := struct {
+		*plain
+		Time time.Time `json:"time"`
+	}{plain: (*plain)(f)}
+	if err := json.Unmarshal(b, &aux); err != nil {
+		return err
+	}
+	if f.CreatedAt.IsZero() {
+		f.CreatedAt = aux.Time
+	}
+	f.Normalize()
+	return nil
+}
+
+// Location renders "file:line" or "file:line-end_line" (or just the file when
+// the line is unknown).
+func (f Finding) Location() string {
+	switch {
+	case f.Line <= 0:
+		return f.File
+	case f.EndLine > f.Line:
+		return fmt.Sprintf("%s:%d-%d", f.File, f.Line, f.EndLine)
+	}
+	return fmt.Sprintf("%s:%d", f.File, f.Line)
 }

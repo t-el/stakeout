@@ -10,6 +10,7 @@ import (
 	"io/fs"
 	"math/rand/v2"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -21,6 +22,7 @@ import (
 	"golang.org/x/time/rate"
 
 	"github.com/t-el/stakeout/internal/config"
+	"github.com/t-el/stakeout/internal/contextgather"
 	"github.com/t-el/stakeout/internal/filter"
 	"github.com/t-el/stakeout/internal/provider"
 	"github.com/t-el/stakeout/internal/report"
@@ -62,6 +64,9 @@ const (
 
 // Engine reviews files with a model. Create one with New.
 type Engine struct {
+	// Version is stamped on findings as scanner_version.
+	Version string
+
 	root      string
 	reportDir string
 	cfg       config.Config
@@ -159,44 +164,49 @@ func (e *Engine) Files() ([]string, error) {
 	return files, err
 }
 
-// reviewFile reads abs, sends it (or its diff against the last reviewed
-// version) to the model, and records the results. It returns every finding at
-// or above the severity threshold; events are emitted only for findings not
-// reported before.
-func (e *Engine) reviewFile(ctx context.Context, abs string) ([]review.Finding, error) {
-	rel, ok := e.rel(abs)
+// readFile loads abs for review. ok is false when the file should be skipped
+// (missing, excluded, not regular, too large, binary, or empty).
+func (e *Engine) readFile(abs string) (rel, content string, ok bool, err error) {
+	rel, ok = e.rel(abs)
 	if !ok {
-		return nil, nil
+		return "", "", false, nil
 	}
 	info, err := os.Lstat(abs)
 	if errors.Is(err, fs.ErrNotExist) {
 		e.mu.Lock()
 		delete(e.cache, abs)
 		e.mu.Unlock()
-		return nil, nil
+		return "", "", false, nil
 	}
 	if err != nil {
-		return nil, err
+		return "", "", false, err
 	}
 	if !info.Mode().IsRegular() {
-		return nil, nil
+		return "", "", false, nil
 	}
 	if max := e.match.MaxSize(); max > 0 && info.Size() > max {
 		e.emit(Event{Kind: EventInfo, File: rel, Message: fmt.Sprintf("skipped: %d KB exceeds max_file_size_kb", info.Size()/1024)})
-		return nil, nil
+		return "", "", false, nil
 	}
 	data, err := os.ReadFile(abs)
 	if err != nil {
+		return "", "", false, err
+	}
+	if !utf8.Valid(data) || bytes.IndexByte(data[:min(len(data), binarySniff)], 0) >= 0 || len(bytes.TrimSpace(data)) == 0 {
+		return "", "", false, nil
+	}
+	return rel, string(data), true, nil
+}
+
+// reviewFile reads abs, sends it (or its diff against the last reviewed
+// version, plus caller and authorization context) to the model, and records
+// the results. It returns every finding at or above the severity threshold;
+// events are emitted only for findings not reported before.
+func (e *Engine) reviewFile(ctx context.Context, abs string) ([]review.Finding, error) {
+	rel, content, ok, err := e.readFile(abs)
+	if err != nil || !ok {
 		return nil, err
 	}
-	if !utf8.Valid(data) || bytes.IndexByte(data[:min(len(data), binarySniff)], 0) >= 0 {
-		return nil, nil
-	}
-	content := string(data)
-	if strings.TrimSpace(content) == "" {
-		return nil, nil
-	}
-
 	e.mu.Lock()
 	old, seen := e.cache[abs]
 	e.mu.Unlock()
@@ -206,16 +216,68 @@ func (e *Engine) reviewFile(ctx context.Context, abs string) ([]review.Finding, 
 	userMsg := review.FullPrompt(rel, content)
 	if seen {
 		if d := unifiedDiff(rel, old, content); d != "" && len(d) < len(content) {
-			userMsg = review.DiffPrompt(rel, d)
+			userMsg = review.DiffPrompt(rel, d, e.callerContext(rel, d, content))
 		}
 	}
 
 	e.emit(Event{Kind: EventReviewing, File: rel})
-	found, err := e.ask(ctx, rel, userMsg)
+	kept, fresh, err := e.analyze(ctx, rel, userMsg)
 	if err != nil {
 		return nil, err
 	}
+	e.mu.Lock()
+	e.cache[abs] = content
+	e.mu.Unlock()
+	e.emit(Event{Kind: EventReviewed, File: rel, Count: fresh})
+	return kept, nil
+}
 
+// AuditFile reviews one file in full, independent of the watch cache, and
+// returns its findings at or above the severity threshold. rel is relative to
+// the project root and must stay inside it. Findings are recorded in the
+// report store (never in the source tree); ones already dismissed come back
+// with their dismissal.
+func (e *Engine) AuditFile(ctx context.Context, rel string) ([]review.Finding, error) {
+	abs, err := filter.ResolveInside(e.root, rel)
+	if err != nil {
+		return nil, err
+	}
+	r, content, ok, err := e.readFile(abs)
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		return nil, fmt.Errorf("%s is not reviewable (missing, excluded by config, too large, binary, or empty)", rel)
+	}
+	e.emit(Event{Kind: EventReviewing, File: r})
+	kept, fresh, err := e.analyze(ctx, r, review.FullPrompt(r, content))
+	if err != nil {
+		return nil, err
+	}
+	e.emit(Event{Kind: EventReviewed, File: r, Count: fresh})
+	if stored, err := report.Load(e.reportDir); err == nil {
+		byID := make(map[string]review.Finding, len(stored))
+		for _, f := range stored {
+			byID[f.ID] = f
+		}
+		for i, f := range kept {
+			if s, ok := byID[f.ID]; ok {
+				kept[i] = s
+			}
+		}
+	}
+	return kept, nil
+}
+
+// analyze asks the model about userMsg, stamps provenance on the findings,
+// drops those below the threshold, and records new ones. It returns the kept
+// findings and how many were new.
+func (e *Engine) analyze(ctx context.Context, rel, userMsg string) ([]review.Finding, int, error) {
+	found, err := e.ask(ctx, rel, userMsg)
+	if err != nil {
+		return nil, 0, err
+	}
+	commit := gitHead(ctx, e.root)
 	threshold := e.cfg.MinSeverityLevel()
 	var kept []review.Finding
 	fresh := 0
@@ -223,6 +285,8 @@ func (e *Engine) reviewFile(ctx context.Context, abs string) ([]review.Finding, 
 		if f.Severity < threshold {
 			continue
 		}
+		f.CommitSHA, f.ScannerVersion = commit, e.Version
+		f.Provider, f.Model = e.prov.Name(), e.prov.Model()
 		kept = append(kept, f)
 		isNew, err := e.rep.Add(f)
 		if err != nil {
@@ -233,11 +297,28 @@ func (e *Engine) reviewFile(ctx context.Context, abs string) ([]review.Finding, 
 			e.emit(Event{Kind: EventFinding, File: rel, Finding: f})
 		}
 	}
-	e.mu.Lock()
-	e.cache[abs] = content
-	e.mu.Unlock()
-	e.emit(Event{Kind: EventReviewed, File: rel, Count: fresh})
-	return kept, nil
+	return kept, fresh, nil
+}
+
+// callerContext gathers callers and authorization context for a diff review.
+func (e *Engine) callerContext(rel, diff, content string) string {
+	return contextgather.Gather(contextgather.Options{
+		Root:    e.root,
+		SkipDir: e.skipDir,
+		Accept:  func(abs string) bool { _, ok := e.rel(abs); return ok },
+	}, rel, diff, content)
+}
+
+// gitHead returns the current commit of the repository containing root, or ""
+// when root is not in a git repository (or git is unavailable).
+func gitHead(ctx context.Context, root string) string {
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "git", "-C", root, "rev-parse", "HEAD").Output()
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(out))
 }
 
 // ask queries the model and parses the reply, retrying malformed output.

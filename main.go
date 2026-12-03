@@ -33,9 +33,13 @@ Usage:
   stakeout run [flags]        watch the tree and report findings until interrupted
   stakeout scan [flags]       review the whole tree once; exit 1 if findings are at or above the threshold
   stakeout init [flags]       write a starter config file
+  stakeout stats [flags]      show finding counts, dismissal rate, and severity breakdown
+  stakeout dismiss <id> [-reason text] [-reopen] [flags]
+                              dismiss (or reopen) a finding by id
+  stakeout mcp [flags]        serve findings to MCP clients over stdio (read-only)
   stakeout version
 
-Common flags (tui, run, scan):
+Common flags (tui, run, scan, stats, dismiss, mcp):
   -C dir          project root (default ".")
   -c file         config file (default: <root>/.stakeout.yaml, then the user config dir)
   -provider name  override provider: anthropic, xai, openai, local
@@ -62,6 +66,12 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return cmdScan(args, stdout, stderr)
 	case "init":
 		err = cmdInit(args, stdout, stderr)
+	case "stats":
+		err = cmdStats(args, stdout, stderr)
+	case "dismiss":
+		err = cmdDismiss(args, stdout, stderr)
+	case "mcp":
+		err = cmdMCP(args, stderr)
 	case "version":
 		fmt.Fprintln(stdout, "stakeout", version)
 	case "help":
@@ -223,6 +233,7 @@ func setup(c *common, stderr io.Writer, sink engine.Sink, needProvider bool) (*e
 		closeFn()
 		return nil, nil, err
 	}
+	eng.Version = version
 	fmt.Fprintf(stderr, "%s\n", dim.Render(fmt.Sprintf("stakeout %s · %s · reports in %s", version, describe(prov), cfg.ReportPath(root))))
 	return eng, closeFn, nil
 }

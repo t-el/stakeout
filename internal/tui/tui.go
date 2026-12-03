@@ -11,7 +11,6 @@ import (
 
 	"github.com/charmbracelet/bubbles/spinner"
 	"github.com/charmbracelet/bubbles/textinput"
-	"github.com/charmbracelet/bubbles/viewport"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 
@@ -62,7 +61,6 @@ const (
 
 const (
 	maxActivity = 500
-	maxFindings = 2000
 )
 
 var (
@@ -102,7 +100,7 @@ type model struct {
 	findings           []review.Finding
 	activity           []activityLine
 
-	vp         viewport.Model
+	fcursor    int // selected row in the findings view (newest first)
 	listIsExt  bool
 	listCursor int
 	input      textinput.Model
@@ -122,8 +120,8 @@ func Run(root, cfgPath string, cfg *config.Config) error {
 	m := &model{
 		root: root, cfgPath: cfgPath, cfg: cfg, input: in, spin: sp,
 		reviewing: map[string]struct{}{}, w: 80, h: 24,
-		vp: viewport.New(80, 20),
 	}
+	m.reload()
 	_, err := tea.NewProgram(m, tea.WithAltScreen()).Run()
 	if m.cancel != nil {
 		m.cancel()
@@ -215,11 +213,7 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.WindowSizeMsg:
 		m.w, m.h = msg.Width, msg.Height
-		m.vp.Width, m.vp.Height = m.w, max(m.h-8, 3)
 		m.input.Width = max(m.w-8, 20)
-		if m.scr == scrFindings {
-			m.vp.SetContent(m.renderFindings())
-		}
 		return m, nil
 	case spinner.TickMsg:
 		if !m.watching {
@@ -286,14 +280,8 @@ func (m *model) onEvent(ev engine.Event) {
 		}
 	case engine.EventFinding:
 		f := ev.Finding
-		m.findings = append(m.findings, f)
-		if len(m.findings) > maxFindings {
-			m.findings = m.findings[len(m.findings)-maxFindings:]
-		}
+		m.reload()
 		m.log(report.Badge(f.Severity) + " " + f.Title + " " + dimStyle.Render(f.Location()))
-		if m.scr == scrFindings {
-			m.vp.SetContent(m.renderFindings())
-		}
 	case engine.EventError:
 		delete(m.reviewing, ev.File)
 		m.log(errStyle.Render("! " + joinFile(ev.File, ev.Message)))
@@ -341,9 +329,8 @@ func (m *model) updateMenu(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			}
 			return m, m.start()
 		case miFindings:
-			m.scr = scrFindings
-			m.vp.SetContent(m.renderFindings())
-			m.vp.GotoTop()
+			m.reload()
+			m.scr, m.fcursor = scrFindings, 0
 		case miExtensions, miExcludes:
 			m.scr, m.listIsExt, m.listCursor = scrList, m.cursor == miExtensions, 0
 		case miProvider:
@@ -391,15 +378,67 @@ func (m *model) save() {
 	m.setStatus("saved "+m.cfgPath, false)
 }
 
+// reload re-reads the findings (with dismissals) from the report directory.
+func (m *model) reload() {
+	findings, err := report.Load(m.cfg.ReportPath(m.root))
+	if err != nil {
+		m.setStatus("loading findings: "+err.Error(), true)
+		return
+	}
+	m.findings = findings
+	m.fcursor = min(m.fcursor, max(len(findings)-1, 0))
+}
+
+// selected returns the finding under the cursor (the view lists newest first).
+func (m *model) selected() (review.Finding, bool) {
+	if m.fcursor < 0 || m.fcursor >= len(m.findings) {
+		return review.Finding{}, false
+	}
+	return m.findings[len(m.findings)-1-m.fcursor], true
+}
+
 func (m *model) updateFindings(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
-	switch msg.String() {
+	key := msg.String()
+	switch key {
 	case "esc", "q", "backspace":
 		m.scr = scrMenu
-		return m, nil
+	case "d":
+		m.toggleDismiss()
+	case "pgup":
+		m.fcursor = max(m.fcursor-10, 0)
+	case "pgdown":
+		m.fcursor = min(m.fcursor+10, max(len(m.findings)-1, 0))
+	default:
+		if len(m.findings) > 0 {
+			m.fcursor = moveCursor(key, m.fcursor, len(m.findings))
+		}
 	}
-	var cmd tea.Cmd
-	m.vp, cmd = m.vp.Update(msg)
-	return m, cmd
+	return m, nil
+}
+
+// toggleDismiss dismisses the selected finding, or reopens it if dismissed.
+func (m *model) toggleDismiss() {
+	f, ok := m.selected()
+	if !ok {
+		return
+	}
+	dir := m.cfg.ReportPath(m.root)
+	var err error
+	if f.Status == review.StatusDismissed {
+		_, err = report.Reopen(dir, f.ID)
+	} else {
+		_, err = report.Dismiss(dir, f.ID, "dismissed in TUI")
+	}
+	if err != nil {
+		m.setStatus(err.Error(), true)
+		return
+	}
+	m.reload()
+	if f.Status == review.StatusDismissed {
+		m.setStatus("reopened "+f.ID, false)
+	} else {
+		m.setStatus("dismissed "+f.ID, false)
+	}
 }
 
 func (m *model) list() *[]string {
@@ -656,9 +695,7 @@ func (m *model) View() string {
 		help = m.viewMenu(&b)
 		b.WriteString(m.viewActivity(strings.Count(b.String(), "\n")))
 	case scrFindings:
-		b.WriteString(headStyle.Render(fmt.Sprintf("Findings (%d)", len(m.findings))) + "\n")
-		b.WriteString(m.vp.View() + "\n")
-		help = "↑/↓ pgup/pgdn scroll · esc back"
+		help = m.viewFindings(&b)
 	case scrList:
 		help = m.viewList(&b)
 	case scrChoice:
@@ -789,15 +826,40 @@ func (m *model) viewInput(b *strings.Builder) string {
 	return "enter confirm · esc cancel"
 }
 
-func (m *model) renderFindings() string {
+func (m *model) viewFindings(b *strings.Builder) string {
+	st := report.ComputeStats(m.findings)
+	b.WriteString(headStyle.Render(fmt.Sprintf("Findings (%d)", st.Total)) +
+		dimStyle.Render(fmt.Sprintf("  ·  open %d  ·  dismissed %d  ·  dismissal rate %.1f%%", st.Open, st.Dismissed, st.DismissalRate)) + "\n")
 	if len(m.findings) == 0 {
-		return dimStyle.Render("No findings yet.")
+		b.WriteString(dimStyle.Render("No findings yet.") + "\n")
+		return "esc back"
 	}
-	var b strings.Builder
-	for i := len(m.findings) - 1; i >= 0; i-- {
-		b.WriteString(report.Terminal(m.findings[i], m.w-2) + "\n")
+	avail := max(m.h-9, 6)
+	rows := min(len(m.findings), max(3, avail/3))
+	start := 0
+	if m.fcursor >= rows {
+		start = m.fcursor - rows + 1
 	}
-	return b.String()
+	for i := start; i < start+rows && i < len(m.findings); i++ {
+		f := m.findings[len(m.findings)-1-i]
+		tag := ""
+		if f.Status == review.StatusDismissed {
+			tag = dimStyle.Render(" [dismissed]")
+		}
+		b.WriteString(menuLine(i == m.fcursor, truncate(report.Badge(f.Severity)+" "+f.Title+" "+dimStyle.Render(f.Location()), m.w-18)+tag) + "\n")
+	}
+	b.WriteString("\n")
+	if f, ok := m.selected(); ok {
+		detail := strings.Split(strings.TrimRight(report.Terminal(f, m.w-2), "\n"), "\n")
+		if f.Status == review.StatusDismissed && f.DismissReason != "" {
+			detail = append(detail, "  "+dimStyle.Render("dismissed: "+f.DismissReason))
+		}
+		if limit := avail - rows; len(detail) > limit && limit > 0 {
+			detail = append(detail[:limit-1], dimStyle.Render("  …"))
+		}
+		b.WriteString(strings.Join(detail, "\n") + "\n")
+	}
+	return "↑/↓ select · d dismiss/reopen · pgup/pgdn · esc back"
 }
 
 func renderOrUnset(v string) string {
